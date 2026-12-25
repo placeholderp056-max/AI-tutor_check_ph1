@@ -1,0 +1,227 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>IRB Tutor</title>
+<style>
+:root{--bg:#f4f6f8;--card:#fff;--ink:#172230;--mute:#5d6b7a;--line:#dbe1e8;--acc:#0b6b5d;--ok:#18794e;--mid:#9a6700;--bad:#b42318}
+*{box-sizing:border-box}
+body{margin:0;font:16px/1.55 system-ui,sans-serif;background:var(--bg);color:var(--ink)}
+main{max-width:760px;margin:0 auto;padding:20px 16px 48px}
+h1{margin:0;font-size:1.6rem} h2{font-size:1.15rem;margin:0 0 8px}
+.mute{color:var(--mute);font-size:.9rem}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;margin-top:14px}
+label{display:block;font-weight:600;font-size:.9rem;margin-top:10px}
+input,select,textarea{width:100%;padding:10px;border:1px solid var(--line);border-radius:8px;font:inherit;background:#fff;color:var(--ink)}
+button{font:inherit;padding:9px 16px;border-radius:8px;border:1px solid var(--acc);background:var(--acc);color:#fff;cursor:pointer;margin:10px 8px 0 0}
+button.alt{background:#fff;color:var(--acc)}
+button:disabled{opacity:.5;cursor:default}
+nav button{margin-top:6px}
+.opt{display:block;width:100%;text-align:left;background:#fff;color:var(--ink);border-color:var(--line);margin-top:8px}
+.opt.right{border-color:var(--ok);background:#e7f6ee;opacity:1}.opt.wrong{border-color:var(--bad);background:#fdecea;opacity:1}
+.correct{color:var(--ok)}.partial{color:var(--mid)}.incorrect{color:var(--bad)}
+.me{background:#e8f1ff;border-radius:8px;padding:8px 12px;margin:10px 0}
+pre{white-space:pre-wrap;background:#eef1f4;padding:8px;border-radius:6px}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main>
+<h1 id="title">IRB Tutor</h1>
+<div class="mute" id="subtitle"></div>
+
+<section class="card" id="setup">
+  <h2>Set up your session</h2>
+  <label for="name">Your name</label><input id="name" maxlength="40">
+  <label for="level">Level</label><select id="level"><option>Beginner</option><option>Intermediate</option><option>Advanced</option></select>
+  <label for="topic">Topic</label><select id="topic"></select>
+  <button id="start">Start learning</button>
+</section>
+
+<div id="app" hidden>
+  <section class="card">
+    <label for="topic2">Topic</label><select id="topic2"></select>
+    <label for="level2">Level</label><select id="level2"><option>Beginner</option><option>Intermediate</option><option>Advanced</option></select>
+    <nav>
+      <button data-mode="learn">Learn</button><button data-mode="practice" class="alt">Practice</button>
+      <button data-mode="quiz" class="alt">Quiz</button><button data-mode="ask" class="alt">Ask a doubt</button>
+      <button data-mode="progress" class="alt">My progress</button>
+    </nav>
+  </section>
+  <section class="card" id="view" aria-live="polite"></section>
+  <p class="mute">AI answers can be wrong. Check regulatory points against the Basel Framework and your local regulator. Do not enter confidential or customer data.</p>
+</div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const view = $('view');
+let syllabus, mode = 'learn', chat = [], asked = [], token = 0;
+let stats = {};   // { topicName: {attempted, correct, partial} }
+try { stats = JSON.parse(localStorage.getItem('irb-stats')) || {}; } catch {}
+
+const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const md = s => esc(s)
+  .replace(/```\w*\n?([\s\S]*?)```/g, '<pre>$1</pre>')
+  .replace(/\*\*(.+?)\*\*/g, '<b>$1</b>')
+  .replace(/`([^`]+)`/g, '<code>$1</code>')
+  .replace(/^#{1,4} (.*)$/gm, '<b>$1</b>')
+  .replace(/^\s*[*-] /gm, '• ')
+  .replace(/\n/g, '<br>');
+
+const topicName = () => syllabus.topics.find(t => t.id === $('topic2').value).name;
+
+async function api(m, extra = {}) {
+  const r = await fetch('/api/tutor', { method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ mode: m, topic: $('topic2').value, level: $('level2').value, name: $('name').value, ...extra }) });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.error || 'Request failed (' + r.status + ')');
+  return data;
+}
+
+// Runs a request; drops the reply if the learner has moved elsewhere meanwhile.
+async function load(target, work, render, retry) {
+  const mine = token;
+  target.innerHTML = '<p class="mute">Thinking…</p>';
+  try { const d = await work(); if (mine === token) render(d); }
+  catch (e) {
+    if (mine !== token) return;
+    target.innerHTML = `<p class="incorrect">${esc(e.message)}</p><button>Try again</button>`;
+    target.querySelector('button').onclick = retry;
+  }
+}
+
+function record(topic, result) {
+  const s = stats[topic] ||= { attempted: 0, correct: 0, partial: 0 };
+  s.attempted++;
+  if (result === 'correct') s.correct++;
+  if (result === 'partial') s.partial++;
+  try { localStorage.setItem('irb-stats', JSON.stringify(stats)); } catch {}
+}
+
+const modes = {
+  learn() {
+    load(view, () => api('learn'), d => {
+      view.innerHTML = `<h2>${esc(topicName())}</h2><div>${md(d.text)}</div><button>Practise this</button>`;
+      view.querySelector('button').onclick = () => go('practice');
+    }, modes.learn);
+  },
+
+  practice() {
+    const topic = topicName();
+    load(view, () => api('question', { asked: asked.slice(-8) }), q => {
+      asked.push(q.question);
+      let tries = 0;
+      view.innerHTML = `<h2>Practice: ${esc(topic)}</h2><div>${md(q.question)}</div>
+        <label for="ans">Your answer</label><textarea id="ans" rows="4" maxlength="1500"></textarea>
+        <button id="check">Check answer</button><button id="hintb" class="alt">Hint</button><button id="next" class="alt">New question</button>
+        <p id="hint" class="mute" hidden></p><div id="fb"></div>`;
+      $('hintb').onclick = () => { $('hint').textContent = q.hint; $('hint').hidden = false; };
+      $('next').onclick = () => go('practice');
+      const check = () => {
+        const answer = $('ans').value.trim();
+        if (!answer) { $('fb').textContent = 'Type an answer first.'; return; }
+        $('check').disabled = true;
+        load($('fb'), () => api('evaluate', { question: q.question, answer }), e => {
+          if (++tries === 1) record(topic, e.verdict);   // only the first attempt counts
+          const done = e.verdict === 'correct';
+          $('check').disabled = done;
+          $('fb').innerHTML = `<p class="${esc(e.verdict)}"><b>${{correct:'Correct',partial:'Partly correct',incorrect:'Not yet'}[e.verdict]}</b></p>
+            <div>${md(e.feedback)}</div>${done ? '' : `<p><b>Try this:</b> ${md(e.hint)}</p>`}
+            <button class="alt" id="reveal">Show worked answer</button>`;
+          $('reveal').onclick = ev => { ev.target.outerHTML = `<p><b>Worked answer</b><br>${md(e.model_answer)}</p>`; $('check').disabled = true; };
+        }, () => { $('check').disabled = false; check(); });
+      };
+      $('check').onclick = check;
+    }, modes.practice);
+  },
+
+  quiz() {
+    const topic = topicName();
+    load(view, () => api('quiz'), d => {
+      let i = 0, score = 0;
+      const show = () => {
+        const q = d.questions[i];
+        view.innerHTML = `<h2>Quiz: question ${i + 1} of ${d.questions.length}</h2><div>${md(q.question)}</div>
+          ${q.options.map(o => `<button class="opt">${esc(o)}</button>`).join('')}<div id="fb"></div>`;
+        const opts = [...view.querySelectorAll('.opt')];
+        opts.forEach((btn, n) => btn.onclick = () => {
+          const ok = n === q.answer_index;
+          if (ok) score++; else btn.classList.add('wrong');
+          opts.forEach(o => o.disabled = true);
+          opts[q.answer_index].classList.add('right');
+          record(topic, ok ? 'correct' : 'incorrect');
+          $('fb').innerHTML = `<p>${md(q.explanation)}</p><button>${i + 1 < d.questions.length ? 'Next' : 'See result'}</button>`;
+          $('fb').querySelector('button').onclick = () => {
+            if (++i < d.questions.length) return show();
+            view.innerHTML = `<h2>You scored ${score} of ${d.questions.length}</h2><button id="p">See recommendation</button><button id="r" class="alt">New quiz</button>`;
+            $('p').onclick = () => go('progress');
+            $('r').onclick = () => go('quiz');
+          };
+        });
+      };
+      show();
+    }, modes.quiz);
+  },
+
+  ask() {
+    view.innerHTML = `<h2>Ask a doubt</h2><div id="log"></div>
+      <label for="doubt">Your question</label><textarea id="doubt" rows="3" maxlength="2000"></textarea>
+      <button id="send">Send</button><div id="wait"></div>`;
+    const draw = () => $('log').innerHTML = chat.map(m => `<div class="${m.role === 'user' ? 'me' : ''}">${md(m.text)}</div>`).join('');
+    const send = () => {
+      $('send').disabled = true;
+      load($('wait'), () => api('ask', { history: chat }), d => {
+        chat.push({ role: 'model', text: d.text }); draw();
+        $('wait').innerHTML = ''; $('send').disabled = false;
+      }, send);
+    };
+    $('send').onclick = () => {
+      const text = $('doubt').value.trim();
+      if (!text) return;
+      // a failed earlier question is replaced, so roles stay alternating
+      if (chat.at(-1)?.role === 'user') chat.pop();
+      chat.push({ role: 'user', text }); $('doubt').value = ''; draw(); send();
+    };
+    draw();
+  },
+
+  progress() {
+    const rows = Object.entries(stats);
+    if (!rows.length) { view.innerHTML = '<h2>My progress</h2><p>No attempts yet. Try Practice or Quiz.</p>'; return; }
+    const total = k => rows.reduce((a, [, s]) => a + s[k], 0);
+    view.innerHTML = `<h2>${esc($('name').value || 'Learner')}'s progress</h2>
+      <p>Attempted: <b>${total('attempted')}</b> · Correct: <b>${total('correct')}</b> · Partly: <b>${total('partial')}</b></p>
+      ${rows.map(([t, s]) => `<div>${esc(t)}: ${s.correct}/${s.attempted}<br><progress max="${s.attempted}" value="${s.correct}"></progress></div>`).join('')}
+      <button id="rec">Get my recommendation</button><button id="reset" class="alt">Reset progress</button><div id="out"></div>`;
+    const rec = () => load($('out'), () => api('recommend', { stats }), d => {
+      const list = a => a.length ? a.map(esc).join(', ') : 'Not enough data yet';
+      $('out').innerHTML = `<p>${md(d.summary)}</p><p><b>Strong:</b> ${list(d.strong)}<br><b>Needs practice:</b> ${list(d.needs_practice)}<br><b>Next lesson:</b> ${esc(d.next_lesson)}</p>`;
+    }, rec);
+    $('rec').onclick = rec;
+    $('reset').onclick = () => { stats = {}; try { localStorage.removeItem('irb-stats'); } catch {} go('progress'); };
+  }
+};
+
+function go(m) {
+  mode = m; token++;
+  document.querySelectorAll('nav button').forEach(b => b.classList.toggle('alt', b.dataset.mode !== m));
+  modes[m]();
+}
+
+fetch('syllabus.json').then(r => r.json()).then(s => {
+  syllabus = s;
+  $('title').textContent = document.title = s.title;
+  $('subtitle').textContent = s.subtitle;
+  const opts = s.topics.map(t => `<option value="${esc(t.id)}">${esc(t.name)}</option>`).join('');
+  $('topic').innerHTML = $('topic2').innerHTML = opts;
+  $('start').onclick = () => {
+    $('topic2').value = $('topic').value; $('level2').value = $('level').value;
+    $('setup').hidden = true; $('app').hidden = false; go('learn');
+  };
+  document.querySelectorAll('nav button').forEach(b => b.onclick = () => go(b.dataset.mode));
+  $('topic2').onchange = $('level2').onchange = () => { chat = []; asked = []; go(mode); };
+});
+</script>
+</body>
+</html>
